@@ -17,8 +17,6 @@ import org.json.JSONObject;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -31,8 +29,9 @@ import dev.tinyasr.app.TinyAsr;
  * composing text (underlined) while you speak, and committed words are inserted
  * permanently as they stabilize. Release to finish.
  *
- * Requires a model (.tzf) to be selected once in the app (it is read from the
- * app's cache dir). Supported on a phone; not verifiable on the headless rig.
+ * The engine is loaded lazily on a background thread (never on the input-view
+ * thread), so the IME always registers and appears in the keyboard list even if
+ * a model is missing or a native load fails.
  */
 public class DictationIme extends InputMethodService {
 
@@ -43,6 +42,7 @@ public class DictationIme extends InputMethodService {
     private boolean speaking = false;
     private long models = 0;
     private long lastSession = 0;
+    private boolean engineReady = false;
     private final List<String> langs = new ArrayList<>();
     private File vadFile;
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -52,6 +52,7 @@ public class DictationIme extends InputMethodService {
         View v = getLayoutInflater().inflate(R.layout.ime_keyboard, null);
         micBtn = v.findViewById(R.id.micBtn);
         micBtn.setOnTouchListener((view, event) -> {
+            if (!engineReady) return false;
             switch (event.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
                     startSpeaking();
@@ -63,22 +64,44 @@ public class DictationIme extends InputMethodService {
             }
             return false;
         });
-        prepareEngine();
+        loadEngineInBackground();
         return v;
     }
 
-    private void prepareEngine() {
+    /** Load model + VAD on a background thread so the IME never blocks/crashes. */
+    private void loadEngineInBackground() {
+        micBtn.setText("loading model…");
         vadFile = new File(getCacheDir(), "silero_vad.onnx");
         copyAssetTo("silero_vad.onnx", vadFile);
         File model = new File(getCacheDir(), "model.tzf");
         if (!model.exists()) {
-            micBtn.setText(getString(R.string.ime_dictate) + "\n(pick a model in the app first)");
+            micBtn.setText(getString(R.string.ime_dictate) + "\n(open the app, pick a .tzf model, then reopen keyboard)");
             return;
         }
-        models = TinyAsr.nativeLoadPaths(model.getAbsolutePath(), vadFile.getAbsolutePath(), 0);
-        langs.clear();
-        int n = TinyAsr.nativeLangCount(models);
-        for (int i = 0; i < n; i++) langs.add(TinyAsr.nativeLang(models, i));
+        new Thread(() -> {
+            long h = 0;
+            try {
+                h = TinyAsr.nativeLoadPaths(model.getAbsolutePath(), vadFile.getAbsolutePath(), 0);
+            } catch (Throwable t) {
+                h = 0;
+            }
+            final long handle = h;
+            ui.post(() -> {
+                if (handle == 0) {
+                    micBtn.setText(getString(R.string.ime_dictate) + "\n(model failed to load)");
+                    return;
+                }
+                models = handle;
+                langs.clear();
+                int n = 0;
+                try { n = TinyAsr.nativeLangCount(handle); } catch (Throwable ignored) {}
+                for (int i = 0; i < n; i++) {
+                    try { langs.add(TinyAsr.nativeLang(handle, i)); } catch (Throwable ignored) {}
+                }
+                engineReady = true;
+                micBtn.setText(getString(R.string.ime_dictate));
+            });
+        }).start();
     }
 
     private String autoLangs() {
@@ -120,6 +143,7 @@ public class DictationIme extends InputMethodService {
                     String json = TinyAsr.nativeSessionPush(session, f, r);
                     if (json != null) applyEvents(json, session);
                 }
+            } catch (Throwable ignored) {
             } finally {
                 try { rec.stop(); } catch (Exception ignored) {}
                 rec.release();
@@ -134,9 +158,12 @@ public class DictationIme extends InputMethodService {
         final long session = lastSession;
         if (session != 0) {
             new Thread(() -> {
-                String fin = TinyAsr.nativeSessionFinish(session);
-                if (fin != null) applyEvents(fin, session);
-                TinyAsr.nativeSessionFree(session);
+                try {
+                    String fin = TinyAsr.nativeSessionFinish(session);
+                    if (fin != null) applyEvents(fin, session);
+                    TinyAsr.nativeSessionFree(session);
+                } catch (Throwable ignored) {
+                }
                 ui.post(() -> micBtn.setText(getString(R.string.ime_dictate)));
             }).start();
         } else {
@@ -186,15 +213,13 @@ public class DictationIme extends InputMethodService {
                 InputConnection ic = getCurrentInputConnection();
                 if (ic == null) return;
                 if (!commitText.isEmpty()) {
-                    // solidify committed words (replace composing first)
                     ic.setComposingText("", 1);
                     ic.commitText(commitText, 1);
                 } else if (!partialText.isEmpty()) {
-                    // show growing partial as composing text
                     ic.setComposingText(partialText, 1);
                 }
             });
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
         }
     }
 
@@ -204,13 +229,15 @@ public class DictationIme extends InputMethodService {
             byte[] b = new byte[1 << 16];
             int n;
             while ((n = in.read(b)) > 0) out.write(b, 0, n);
-        } catch (Exception ignored) { }
+        } catch (Throwable ignored) { }
     }
 
     @Override
     public void onDestroy() {
         speaking = false;
-        if (models != 0) TinyAsr.nativeFree(models);
+        if (models != 0) {
+            try { TinyAsr.nativeFree(models); } catch (Throwable ignored) {}
+        }
         models = 0;
         super.onDestroy();
     }
